@@ -1,0 +1,44 @@
+# One primary and two async read replicas, plus a router that applies read-your-writes.
+# Lab credentials only. Do not reuse them anywhere.
+x-pg-env: &pg-env
+  POSTGRES_PASSWORD: postgres
+  REPL_PASSWORD: replpass
+
+services:
+  primary:
+    image: postgres:17
+    environment: *pg-env
+    volumes:
+      - ./primary/init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres"]
+      interval: 1s
+      retries: 30
+
+  replica-a: &replica
+    image: postgres:17
+    user: postgres
+    environment: *pg-env
+    entrypoint: ["/replica.sh"]
+    volumes:
+      - ./replica/replica.sh:/replica.sh:ro
+    depends_on:
+      primary: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres"]
+      interval: 1s
+      retries: 60
+
+  replica-b: *replica
+
+  router:
+    build: ./router
+    environment:
+      PRIMARY_DSN: host=primary user=postgres password=postgres dbname=postgres
+      REPLICAS: replica-a=host=replica-a user=postgres password=postgres dbname=postgres;replica-b=host=replica-b user=postgres password=postgres dbname=postgres
+      POLL_MS: "50"
+    ports:
+      - "8080:8080"
+    depends_on:
+      replica-a: { condition: service_healthy }
+      replica-b: { condition: service_healthy }

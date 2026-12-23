@@ -1,0 +1,30 @@
+
+=== 1. Start primary, replica-a, replica-b, router
+{"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/4000000"}}
+
+=== 2. Pause WAL replay on both replicas (simulates replica lag)
+
+=== 3. POST an order. The primary returns its WAL position as the token
+order id=1 token=0/40001B0
+
+=== 4. Naive read (round robin, no token): stale, the replica does not have the order
+{"served_by":"replica-a","found":false,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/4000000"}}
+
+=== 5. Read with the token: no replica is at the token, so the router uses the primary
+{"served_by":"primary","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/4000000"}}
+
+=== 6. Resume replica-b only. Read with the token: replica-b qualifies, replica-a does not
+{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/40001B0"}}
+{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/40001B0"}}
+{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/40001B0"}}
+
+=== 7. Resume replica-a. Reads with the token now round robin over both replicas
+{"served_by":"replica-a","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
+{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
+{"served_by":"replica-a","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
+{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
+
+=== 8. Read without a token (a session that never wrote): any replica
+{"served_by":"replica-a","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
+
+Done. Clean up with: docker compose down -v
