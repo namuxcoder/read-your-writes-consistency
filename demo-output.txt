@@ -1,30 +1,30 @@
+Start: primary, replica-a, replica-b, app. Set the balance to 0.
+   GET /status -> HTTP 200 {"replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/40000F8"}}
 
-=== 1. Start primary, replica-a, replica-b, router
-{"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/4000000"}}
+=== 1. Pause replica A only, so it falls behind
+   OK: replica-a replay is paused
 
-=== 2. Pause WAL replay on both replicas (simulates replica lag)
+=== 2. Deposit $100. The app keeps the position in a cookie. Wait for replica B to catch up
+   POST /deposit -> HTTP 200 {"deposited":100,"balance":100,"position":"0/4000168"}
+   OK: HTTP 200 and .deposited == 100 and .balance == 100 and (.position | test("^[0-9A-F]+/[0-9A-F]+$"))
+   OK: cookie position=0/4000168
 
-=== 3. POST an order. The primary returns its WAL position as the token
-order id=1 token=0/40001B0
+=== 3. Refresh without the fix: replica A is behind and shows the old balance
+   GET /balance?routing=naive -> HTTP 200 {"balance":0,"served_by":"replica-a","needed":"0/4000168","replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/4000168"}}
+   OK: HTTP 200 and .balance == 0 and .served_by == "replica-a"
 
-=== 4. Naive read (round robin, no token): stale, the replica does not have the order
-{"served_by":"replica-a","found":false,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/4000000"}}
+=== 4. Refresh with the fix: replica A is skipped, replica B has caught up and answers
+   GET /balance -> HTTP 200 {"balance":100,"served_by":"replica-b","needed":"0/4000168","replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/4000168"}}
+   OK: HTTP 200 and .balance == 100 and .served_by == "replica-b"
 
-=== 5. Read with the token: no replica is at the token, so the router uses the primary
-{"served_by":"primary","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/4000000"}}
+=== 5. Pause replica B too and deposit again: no replica has caught up, so the primary answers
+   POST /deposit -> HTTP 200 {"deposited":100,"balance":200,"position":"0/40001D8"}
+   OK: HTTP 200 and .balance == 200
+   GET /balance -> HTTP 200 {"balance":200,"served_by":"primary","needed":"0/40001D8","replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/4000168"}}
+   OK: HTTP 200 and .balance == 200 and .served_by == "primary"
 
-=== 6. Resume replica-b only. Read with the token: replica-b qualifies, replica-a does not
-{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/40001B0"}}
-{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/40001B0"}}
-{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/4000000","replica-b":"0/40001B0"}}
+=== 6. Stop the primary: the app returns an error, not an old balance
+   GET /balance -> HTTP 503 {"error":"Can't confirm your latest balance. Try again."}
+   OK: HTTP 503 and .error == "Can't confirm your latest balance. Try again."
 
-=== 7. Resume replica-a. Reads with the token now round robin over both replicas
-{"served_by":"replica-a","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
-{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
-{"served_by":"replica-a","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
-{"served_by":"replica-b","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
-
-=== 8. Read without a token (a session that never wrote): any replica
-{"served_by":"replica-a","found":true,"replay_lsn":{"replica-a":"0/40001B0","replica-b":"0/40001B0"}}
-
-Done. Clean up with: docker compose down -v
+All six steps gave the expected answer.

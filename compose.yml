@@ -1,4 +1,4 @@
-# One primary and two async read replicas, plus a router that applies read-your-writes.
+# One primary and two async read replicas, plus the app that applies read-your-writes.
 # Lab credentials only. Do not reuse them anywhere.
 x-pg-env: &pg-env
   POSTGRES_PASSWORD: postgres
@@ -31,8 +31,8 @@ services:
 
   replica-b: *replica
 
-  router:
-    build: ./router
+  app:
+    build: ./app
     environment:
       PRIMARY_DSN: host=primary user=postgres password=postgres dbname=postgres
       REPLICAS: replica-a=host=replica-a user=postgres password=postgres dbname=postgres;replica-b=host=replica-b user=postgres password=postgres dbname=postgres

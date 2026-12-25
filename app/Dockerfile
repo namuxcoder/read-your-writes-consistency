@@ -1,4 +1,4 @@
 FROM python:3.13-slim
 RUN pip install --no-cache-dir "psycopg[binary]==3.2.*"
-COPY router.py /router.py
-CMD ["python", "-u", "/router.py"]
+COPY app.py /app.py
+CMD ["python", "-u", "/app.py"]
