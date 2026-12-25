@@ -1,10 +1,13 @@
-Last Updated: 2026-12-25 13:56 UTC
+Last Updated: 2026-12-25 14:54 UTC
 
 # Read-your-writes demo: the bank balance
 
 This demo follows the consistency video. A bank app has one primary and two async read replicas.
 A user deposits $100 and refreshes. The app makes sure the user sees $100, not $0. If it cannot be
 sure, it returns an error. A wrong balance is worse than an error, so the app chooses consistency.
+
+For a step-by-step deep dive, with diagrams, the code for each step, and SQL and WAL evidence, read
+[README.demo.md](README.demo.md).
 
 ## How it works
 
@@ -32,6 +35,7 @@ This covers only the user who wrote. When every user must see the latest balance
 | [primary/init.sh](primary/init.sh) | Creates the replication role and the `accounts` table (user `ana`, balance 0) |
 | [replica/replica.sh](replica/replica.sh) | `pg_basebackup -R` once, then runs as a hot standby |
 | [app/app.py](app/app.py) | The app: deposit, balance, the position cookie and the 503 rule |
+| [README.demo.md](README.demo.md) | The walk-through, one step per video stage. Raw output: [README.demo.capture.txt](README.demo.capture.txt) |
 | [demo.sh](demo.sh) | The six steps. Each step checks its answer and the script exits 1 on a wrong answer |
 
 ## Environment
