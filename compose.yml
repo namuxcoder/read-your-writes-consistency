@@ -7,6 +7,9 @@ x-pg-env: &pg-env
 services:
   primary:
     image: postgres:17
+    # Keep old log files, so a replica that is still cloning can fetch them. Without this, two replicas that
+    # clone at the same time can fail with "requested WAL segment ... has already been removed".
+    command: ["postgres", "-c", "wal_keep_size=256MB"]
     environment: *pg-env
     volumes:
       - ./primary/init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro

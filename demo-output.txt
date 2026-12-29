@@ -1,30 +1,53 @@
-Start: primary, replica-a, replica-b, app. Set the balance to 0.
-   GET /status -> HTTP 200 {"replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/40000F8"}}
 
-=== 1. Pause replica A only, so it falls behind
-   OK: replica-a replay is paused
+=== Stage 1. The setup: one app, one primary, two replicas. The balance is $0
+   GET /status -> HTTP 200 {"replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/50000F8"}}
+   OK: HTTP 200 and .replay_lsn["replica-a"] == .replay_lsn["replica-b"]
 
-=== 2. Deposit $100. The app keeps the position in a cookie. Wait for replica B to catch up
-   POST /deposit -> HTTP 200 {"deposited":100,"balance":100,"position":"0/4000168"}
-   OK: HTTP 200 and .deposited == 100 and .balance == 100 and (.position | test("^[0-9A-F]+/[0-9A-F]+$"))
-   OK: cookie position=0/4000168
-
-=== 3. Refresh without the fix: replica A is behind and shows the old balance
-   GET /balance?routing=naive -> HTTP 200 {"balance":0,"served_by":"replica-a","needed":"0/4000168","replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/4000168"}}
+=== Stage 2. The problem: replica A falls behind, a user deposits $100, and the refresh says $0
+   replica-a stopped applying changes
+   POST /deposit -> HTTP 200 {"deposited":100,"balance":100,"position":"0/5000168"}
+   OK: HTTP 200 and .balance == 100
+   GET /balance?routing=naive -> HTTP 200 {"balance":0,"served_by":"replica-a","needed":"0/5000168","replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/5000168"}}
    OK: HTTP 200 and .balance == 0 and .served_by == "replica-a"
 
-=== 4. Refresh with the fix: replica A is skipped, replica B has caught up and answers
-   GET /balance -> HTTP 200 {"balance":100,"served_by":"replica-b","needed":"0/4000168","replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/4000168"}}
+=== Stage 3. The question: how do you guarantee users see their own deposits? Nothing to run
+
+=== Stage 4. The fix: the app remembers position 0/5000168, skips replica A, and reads replica B
+   GET /balance -> HTTP 200 {"balance":100,"served_by":"replica-b","needed":"0/5000168","replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/5000168"}}
    OK: HTTP 200 and .balance == 100 and .served_by == "replica-b"
 
-=== 5. Pause replica B too and deposit again: no replica has caught up, so the primary answers
-   POST /deposit -> HTTP 200 {"deposited":100,"balance":200,"position":"0/40001D8"}
+=== Stage 4, continued. Replica B falls behind too, so the primary answers
+   POST /deposit -> HTTP 200 {"deposited":100,"balance":200,"position":"0/50001D8"}
    OK: HTTP 200 and .balance == 200
-   GET /balance -> HTTP 200 {"balance":200,"served_by":"primary","needed":"0/40001D8","replay_lsn":{"replica-a":"0/40000F8","replica-b":"0/4000168"}}
+   GET /balance -> HTTP 200 {"balance":200,"served_by":"primary","needed":"0/50001D8","replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/5000168"}}
    OK: HTTP 200 and .balance == 200 and .served_by == "primary"
 
-=== 6. Stop the primary: the app returns an error, not an old balance
+=== Stage 4, remember each read. Another device deposits $100. Your balance must not go up and then down
+   GET /balance -> HTTP 200 {"balance":200,"served_by":"replica-b","needed":"0/50001D8","replay_lsn":{"replica-a":"0/50001D8","replica-b":"0/50001D8"}}
+   another device deposits $100
+   GET /balance -> ["replica-a",200]
+   GET /balance -> ["replica-b",300]
+   GET /balance -> ["replica-b",300]
+   GET /balance -> ["replica-b",300]
+   GET /balance -> ["replica-b",300]
+   GET /balance -> ["replica-b",300]
+   OK: the balance never went down
+
+=== Stage 5. The harder part: when servers can't reach each other, choose consistency or availability. Nothing to run
+
+=== Stage 6. Choosing consistency: no replica has caught up and the primary is down, so return an error
+   POST /deposit -> HTTP 200 {"deposited":100,"balance":400,"position":"0/50002B8"}
+   OK: HTTP 200 and .balance == 400
    GET /balance -> HTTP 503 {"error":"Can't confirm your latest balance. Try again."}
    OK: HTTP 503 and .error == "Can't confirm your latest balance. Try again."
 
-All six steps gave the expected answer.
+=== Stage 6, continued. The primary is still down, but replica B catches up, so it may answer
+   GET /balance -> HTTP 200 {"balance":400,"served_by":"replica-b","needed":"0/50002B8","replay_lsn":{"replica-a":"0/50001D8","replica-b":"0/5000330"}}
+   OK: HTTP 200 and .balance == 400 and .served_by == "replica-b"
+
+=== Stage 6, the limit. A user who never deposited can still get an old balance from replica A
+   GET /balance, no cookie -> ["replica-b",400]
+   GET /balance, no cookie -> ["replica-a",200]
+   OK: one old answer, one new answer
+
+Every stage gave the expected answer.

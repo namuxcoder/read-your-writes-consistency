@@ -1,10 +1,11 @@
 #!/bin/bash
-# Play the consistency video's story: a $100 deposit, then a refresh.
+# Play the consistency video's story, stage by stage: a $100 deposit, then a refresh.
 # Each step checks its answer. The script stops with exit 1 on a wrong answer.
 set -euo pipefail
 cd "$(dirname "$0")"
 API=http://localhost:8080
-JAR=$(mktemp)  # the cookie jar, as a browser keeps it
+JAR=$(mktemp)    # the cookie jar, as a browser keeps it
+OTHER=$(mktemp)  # a second browser
 
 sql() { docker compose exec -T "$1" psql -U postgres -tAc "$2"; }
 step() { printf '\n=== %s\n' "$*"; }
@@ -24,6 +25,8 @@ expect() { # expect <http code> <jq test on BODY>
   echo "   OK: HTTP $1 and $2"
 }
 
+position() { awk '$6 == "position" {print $7}' "$JAR"; }  # what the app remembers for this browser
+
 caught_up() { # caught_up <replica>: wait until it has replayed everything on the primary
   local p; p=$(sql primary "SELECT pg_current_wal_lsn()")
   for _ in $(seq 50); do
@@ -36,47 +39,81 @@ caught_up() { # caught_up <replica>: wait until it has replayed everything on th
 restore() { # on any exit: primary up, both replicas replaying, no cookie jar
   docker compose start primary >/dev/null 2>&1 || true
   for r in replica-a replica-b; do sql "$r" "SELECT pg_wal_replay_resume()" >/dev/null 2>&1 || true; done
-  rm -f "$JAR"
+  rm -f "$JAR" "$OTHER"
 }
 trap restore EXIT
 
-echo "Start: primary, replica-a, replica-b, app. Set the balance to 0."
+step "Stage 1. The setup: one app, one primary, two replicas. The balance is \$0"
 docker compose up -d --build --wait >/dev/null 2>&1
 until curl -sf "$API/status" >/dev/null; do sleep 0.5; done
 sql primary "UPDATE accounts SET balance = 0 WHERE user_id = 'ana'" >/dev/null
 caught_up replica-a; caught_up replica-b
 call GET /status
+expect 200 '.replay_lsn["replica-a"] == .replay_lsn["replica-b"]'
 
-step "1. Pause replica A only, so it falls behind"
+step "Stage 2. The problem: replica A falls behind, a user deposits \$100, and the refresh says \$0"
 sql replica-a "SELECT pg_wal_replay_pause()" >/dev/null
 [ "$(sql replica-a "SELECT pg_is_wal_replay_paused()")" = t ] || fail "replica-a is not paused"
-echo "   OK: replica-a replay is paused"
-
-step "2. Deposit \$100. The app keeps the position in a cookie. Wait for replica B to catch up"
+echo "   replica-a stopped applying changes"
 call POST /deposit
-expect 200 '.deposited == 100 and .balance == 100 and (.position | test("^[0-9A-F]+/[0-9A-F]+$"))'
-grep -q 'position' "$JAR" || fail "no position cookie in the jar"
-echo "   OK: cookie position=$(awk '$6 == "position" {print $7}' "$JAR")"
+expect 200 '.balance == 100'
+DEPOSIT=$(position); [ -n "$DEPOSIT" ] || fail "no position cookie in the jar"
 caught_up replica-b
-
-step "3. Refresh without the fix: replica A is behind and shows the old balance"
 call GET '/balance?routing=naive'
 expect 200 '.balance == 0 and .served_by == "replica-a"'
 
-step "4. Refresh with the fix: replica A is skipped, replica B has caught up and answers"
+step "Stage 3. The question: how do you guarantee users see their own deposits? Nothing to run"
+
+step "Stage 4. The fix: the app remembers position $DEPOSIT, skips replica A, and reads replica B"
 call GET /balance
 expect 200 '.balance == 100 and .served_by == "replica-b"'
 
-step "5. Pause replica B too and deposit again: no replica has caught up, so the primary answers"
+step "Stage 4, continued. Replica B falls behind too, so the primary answers"
 sql replica-b "SELECT pg_wal_replay_pause()" >/dev/null
 call POST /deposit
 expect 200 '.balance == 200'
 call GET /balance
 expect 200 '.balance == 200 and .served_by == "primary"'
 
-step "6. Stop the primary: the app returns an error, not an old balance"
+step "Stage 4, remember each read. Another device deposits \$100. Your balance must not go up and then down"
+for r in replica-a replica-b; do sql "$r" "SELECT pg_wal_replay_resume()" >/dev/null; done
+caught_up replica-a; caught_up replica-b
+call GET /balance
+sql replica-a "SELECT pg_wal_replay_pause()" >/dev/null
+curl -s -c "$OTHER" -X POST "$API/deposit" >/dev/null; echo "   another device deposits \$100"
+caught_up replica-b
+LAST=0
+for _ in 1 2 3 4 5 6; do
+  BODY=$(curl -s -b "$JAR" -c "$JAR" "$API/balance"); NOW=$(jq .balance <<<"$BODY")
+  echo "   GET /balance -> $(jq -c '[.served_by, .balance]' <<<"$BODY")"
+  [ "$NOW" -ge "$LAST" ] || fail "the balance went from $LAST back to $NOW"
+  LAST=$NOW
+done
+[ "$LAST" = 300 ] || fail "expected 300 at the end, got $LAST"
+echo "   OK: the balance never went down"
+
+step "Stage 5. The harder part: when servers can't reach each other, choose consistency or availability. Nothing to run"
+
+step "Stage 6. Choosing consistency: no replica has caught up and the primary is down, so return an error"
+sql replica-b "SELECT pg_wal_replay_pause()" >/dev/null
+call POST /deposit
+expect 200 '.balance == 400'
 docker compose stop primary >/dev/null 2>&1
 call GET /balance
 expect 503 '.error == "Can'"'"'t confirm your latest balance. Try again."'
 
-printf '\nAll six steps gave the expected answer.\n'
+step "Stage 6, continued. The primary is still down, but replica B catches up, so it may answer"
+sql replica-b "SELECT pg_wal_replay_resume()" >/dev/null; sleep 1
+call GET /balance
+expect 200 '.balance == 400 and .served_by == "replica-b"'
+
+step "Stage 6, the limit. A user who never deposited can still get an old balance from replica A"
+SEEN=""
+for _ in 1 2; do # the app takes turns, so two reads reach both replicas
+  BODY=$(curl -s "$API/balance"); echo "   GET /balance, no cookie -> $(jq -c '[.served_by, .balance]' <<<"$BODY")"
+  SEEN="$SEEN $(jq .balance <<<"$BODY")"
+done
+[[ $SEEN == *" 200"* && $SEEN == *" 400"* ]] || fail "expected one read of 200 and one of 400, got$SEEN"
+echo "   OK: one old answer, one new answer"
+
+printf '\nEvery stage gave the expected answer.\n'

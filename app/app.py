@@ -1,6 +1,7 @@
 """Read-your-writes demo app: one primary, two async replicas, one bank balance.
 
 Deposit: commit on the primary, then remember the WAL position (LSN) in a cookie.
+Every read moves that position forward too, so a balance never goes backwards.
 Balance: read from a replica whose replay LSN is at or past that position, else from
 the primary. If the primary is needed and cannot be reached, return 503. For a bank,
 an error is better than an old balance.
@@ -22,6 +23,8 @@ POLL_S = int(os.environ.get("POLL_MS", "50")) / 1000
 USER = "ana"  # one hard-coded user: this is a local demo
 NAIVE_REPLICA = next(iter(REPLICAS))  # the read without the fix always uses replica-a
 UNREACHABLE = "Can't confirm your latest balance. Try again."
+# A lost connection can hide a deposit that went through, so never tell the user to just try again.
+DEPOSIT_UNKNOWN = "Can't confirm your deposit. Check your balance before you try again."
 
 # Last polled replay LSN per replica, as an int. None means out of rotation.
 replay_lsn = {name: None for name in REPLICAS}
@@ -58,7 +61,7 @@ def poll_replica(name: str, dsn: str) -> None:
             time.sleep(1)
 
 
-def pick_node(needed: int | float | None) -> str:
+def pick_node(needed: float | None) -> str:
     """A replica at or past the position, round robin. None: any replica. Else the primary."""
     ready = [n for n, pos in replay_lsn.items()
              if pos is not None and (needed is None or pos >= needed)]
@@ -82,12 +85,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def handle_request(self, action) -> None:
+    def handle_request(self, action, error: str = UNREACHABLE) -> None:
         try:
             action()
         except psycopg.OperationalError as e:
             print(f"database unreachable: {str(e).strip()}", flush=True)
-            self.reply(503, {"error": UNREACHABLE})
+            self.reply(503, {"error": error})
 
     def positions(self) -> dict:
         return {n: (int_to_lsn(p) if p is not None else None) for n, p in replay_lsn.items()}
@@ -106,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                 position = conn.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
             self.reply(200, {"deposited": 100, "balance": balance, "position": position}, position)
 
-        self.handle_request(action)
+        self.handle_request(action, DEPOSIT_UNKNOWN)
 
     def do_GET(self) -> None:
         url = urlparse(self.path)
@@ -127,8 +130,13 @@ class Handler(BaseHTTPRequestHandler):
             with connect(dsn_for(node), autocommit=True) as conn:
                 balance = conn.execute("SELECT balance FROM accounts WHERE user_id = %s",
                                        (USER,)).fetchone()[0]
+                # Read the node's position after the balance, so it is at or past what the user just saw.
+                seen = lsn_to_int(conn.execute(
+                    "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()"
+                    " ELSE pg_current_wal_lsn() END::text").fetchone()[0])
+            behind = needed is not None and needed != float("inf") and seen < needed  # only the naive read
             self.reply(200, {"balance": balance, "served_by": node, "needed": position,
-                             "replay_lsn": self.positions()})
+                             "replay_lsn": self.positions()}, None if behind else int_to_lsn(seen))
 
         self.handle_request(action)
 

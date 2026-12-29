@@ -1,5 +1,9 @@
 Last Updated: 2026-12-25 14:53 UTC
 
+> This is the earlier walk-through. It describes the demo as it was in commit `7a254df`, before the README, the
+> demo and the video were lined up. Start with [README.md](README.md). Code excerpts and line numbers here are from
+> that older version.
+
 # Read-your-writes, step by step
 
 This walk-through follows the consistency video, one stage at a time. Each step has three layers:
