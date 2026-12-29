@@ -1,4 +1,4 @@
-Last Updated: 2026-12-29 04:51 UTC
+Last Updated: 2026-12-29 05:18 UTC
 
 # Read your writes: build it yourself
 
@@ -21,7 +21,7 @@ asks next.
 | [5. The harder part](#stage-5-the-harder-part) | 1:32 | Nothing. This is where you choose what matters more |
 | [6. Choosing consistency](#stage-6-choosing-consistency) | 1:47 | An error instead of an old balance |
 | [7. The recap](#stage-7-the-recap) | 2:06 | Your answer in the interview |
-| [Beyond the video](#beyond-the-video-what-interviewers-ask-next) | | Four harder questions, with answers |
+| [Beyond the video](#beyond-the-video-what-interviewers-ask-next) | | Five harder questions, with answers |
 | [Now build it](#now-build-it-yourself) | | Take the fix out, and write it again |
 
 ## Words you need first
@@ -249,6 +249,9 @@ def pick_node(needed: float | None) -> str:
 An answer that is up to 50 ms old is safe here. Positions only go up, so an old answer can only make a replica look
 *further behind* than it is. The worst case is a read that goes to the primary when a replica was ready.
 
+If the cookie can't be read as a position, the app doesn't know what you need. It reads the primary, which has
+everything.
+
 #### See it
 
 ```bash
@@ -468,6 +471,17 @@ Two separate things went wrong:
 
 This demo doesn't do number 2. It is a good exercise.
 
+### "What changes when the writes are sharded?"
+
+Each shard has its own primary, its own replicas and its own log. So a position only means something inside one shard.
+
+1. The key, such as the user id, picks the shard for writes and for reads.
+2. After a write, return the position together with the shard, such as `shard2:0/4000168`.
+3. The client keeps the latest position for each shard.
+4. On a read, compare only with that shard's replicas. If none is ready, read that shard's primary.
+
+Never compare positions from two shards. `0/5000000` on one says nothing about `0/4000000` on the other.
+
 ### "Does the app have to do all this?"
 
 There are simpler and newer choices. Know at least the first two:
@@ -532,7 +546,6 @@ docker compose down -v    # deletes the containers and the database
 | [`primary/init.sh`](primary/init.sh), [`replica/replica.sh`](replica/replica.sh) | Set up the copying |
 | [`app/app.py`](app/app.py) | The app: deposit, balance, the position and the check |
 | [`images/shots.sh`](images/shots.sh) | Takes the pictures on this page from the video |
-| [`README.demo.md`](README.demo.md) | The earlier, longer walk-through. It describes the version before this one |
 
 The output on this page is from Linux, Docker 29 and PostgreSQL 17, on 2026-12-27. Your positions will be
 different. The balances, and which server answers, should be the same. On 2026-12-29, `demo.sh` and
