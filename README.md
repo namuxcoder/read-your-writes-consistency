@@ -1,4 +1,4 @@
-Last Updated: 2026-12-29 04:48 UTC
+Last Updated: 2026-12-29 04:51 UTC
 
 # Read your writes: build it yourself
 
@@ -496,8 +496,8 @@ has session tokens.
 ### "The deposit request timed out. Should the user press the button again?"
 
 Not blindly. The deposit may have gone through, and only the answer got lost. So for a failed deposit this app says "check
-your balance before you try again". The real fix is an idempotency key, which has
-[its own demo](../../system-design-demos/04-idempotency/).
+your balance before you try again". The real fix is an idempotency key, which is
+a separate system design topic.
 
 ## Now build it yourself
 
@@ -535,7 +535,8 @@ docker compose down -v    # deletes the containers and the database
 | [`README.demo.md`](README.demo.md) | The earlier, longer walk-through. It describes the version before this one |
 
 The output on this page is from Linux, Docker 29 and PostgreSQL 17, on 2026-12-27. Your positions will be
-different. The balances, and which server answers, should be the same. This version has not been run on a Mac yet.
+different. The balances, and which server answers, should be the same. On 2026-12-29, `demo.sh` and
+`failover.sh` also passed on macOS 15.5 (Intel, OrbStack), on port 18080.
 
 ## Sources
 

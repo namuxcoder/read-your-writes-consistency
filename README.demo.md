@@ -1,8 +1,8 @@
-Last Updated: 2026-12-25 14:53 UTC
+Last Updated: 2026-12-29 04:51 UTC
 
-> This is the earlier walk-through. It describes the demo as it was in commit `7a254df`, before the README, the
+> This is the earlier walk-through. It describes the demo as it was in commit `145f068`, before the README, the
 > demo and the video were lined up. Start with [README.md](README.md). Code excerpts and line numbers here are from
-> that older version.
+> that older version. The folder was called `demo` then, so the captured container and image names start with `demo-`.
 
 # Read-your-writes, step by step
 
@@ -92,7 +92,7 @@ at or past your LSN has your write. A replica behind it does not.
 
 ## Docker images in use
 
-Commit under test: `ea7766c`.
+Commit under test: `52ca354`.
 
 ```bash
 docker compose images
@@ -148,7 +148,7 @@ You need Docker with Compose v2, `bash`, `curl` and `jq`. Port 8080 must be free
 3. Paste the helper functions into the same shell. They only read state, except `caught_up`, which waits.
 
 ```bash
-cd read-your-writes-consistency/demo
+cd read-your-writes-consistency
 JAR=$(mktemp)
 sql()   { docker compose exec -T "$1" psql -U postgres -tAc "$2"; }
 pos()   { awk '$6 == "position" {print $7}' "$JAR"; }   # the position cookie the app set
