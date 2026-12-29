@@ -41,7 +41,7 @@ services:
       REPLICAS: replica-a=host=replica-a user=postgres password=postgres dbname=postgres;replica-b=host=replica-b user=postgres password=postgres dbname=postgres
       POLL_MS: "50"
     ports:
-      - "8080:8080"
+      - "${PORT:-8080}:8080"
     depends_on:
       replica-a: { condition: service_healthy }
       replica-b: { condition: service_healthy }

@@ -3,17 +3,36 @@
 # Each step checks its answer. The script stops with exit 1 on a wrong answer.
 set -euo pipefail
 cd "$(dirname "$0")"
-API=http://localhost:8080
+export PORT=${PORT:-8080}  # to use another port: PORT=18080 ./demo.sh
+API=http://localhost:$PORT
 JAR=$(mktemp)    # the cookie jar, as a browser keeps it
 OTHER=$(mktemp)  # a second browser
 
 sql() { docker compose exec -T "$1" psql -U postgres -tAc "$2"; }
 step() { printf '\n=== %s\n' "$*"; }
 fail() { echo "   FAILED: $*"; exit 1; }
+set -E; trap 'echo "   STOPPED at line $LINENO: $BASH_COMMAND"' ERR  # never stop without a reason
+
+start() { # build and start everything. If that fails, say why
+  local log; log=$(mktemp)
+  echo "   Starting the containers. The first time can take a few minutes"
+  if ! docker compose up -d --build --wait >"$log" 2>&1; then
+    tail -5 "$log" | sed 's/^/   /'
+    grep -qE 'port is already allocated|address already in use' "$log" &&
+      echo "   Another program uses port $PORT. Stop it, or pick another port: PORT=18080 $0"
+    rm -f "$log"; fail "the containers did not start"
+  fi
+  rm -f "$log"
+  # After a port clash, Docker can start the app without its port. Then another program would answer us.
+  docker compose port app 8080 >/dev/null 2>&1 ||
+    fail "another program uses port $PORT. Stop it, or pick another port: PORT=18080 $0"
+  for _ in $(seq 60); do curl -sf "$API/status" >/dev/null && return; sleep 0.5; done
+  docker compose logs --tail 5 app; fail "the app does not answer on $API"
+}
 
 call() { # call <method> <path>: sets CODE and BODY
   local out
-  out=$(curl -s -b "$JAR" -c "$JAR" -X "$1" -w '\n%{http_code}' "$API$2")
+  out=$(curl -sS -b "$JAR" -c "$JAR" -X "$1" -w '\n%{http_code}' "$API$2")
   CODE=${out##*$'\n'}
   BODY=$(jq -c . <<<"${out%$'\n'*}")
   echo "   $1 $2 -> HTTP $CODE $BODY"
@@ -44,8 +63,7 @@ restore() { # on any exit: primary up, both replicas replaying, no cookie jar
 trap restore EXIT
 
 step "Stage 1. The setup: one app, one primary, two replicas. The balance is \$0"
-docker compose up -d --build --wait >/dev/null 2>&1
-until curl -sf "$API/status" >/dev/null; do sleep 0.5; done
+start
 sql primary "UPDATE accounts SET balance = 0 WHERE user_id = 'ana'" >/dev/null
 caught_up replica-a; caught_up replica-b
 call GET /status
@@ -80,11 +98,11 @@ for r in replica-a replica-b; do sql "$r" "SELECT pg_wal_replay_resume()" >/dev/
 caught_up replica-a; caught_up replica-b
 call GET /balance
 sql replica-a "SELECT pg_wal_replay_pause()" >/dev/null
-curl -s -c "$OTHER" -X POST "$API/deposit" >/dev/null; echo "   another device deposits \$100"
+curl -sS -c "$OTHER" -X POST "$API/deposit" >/dev/null; echo "   another device deposits \$100"
 caught_up replica-b
 LAST=0
 for _ in 1 2 3 4 5 6; do
-  BODY=$(curl -s -b "$JAR" -c "$JAR" "$API/balance"); NOW=$(jq .balance <<<"$BODY")
+  BODY=$(curl -sS -b "$JAR" -c "$JAR" "$API/balance"); NOW=$(jq .balance <<<"$BODY")
   echo "   GET /balance -> $(jq -c '[.served_by, .balance]' <<<"$BODY")"
   [ "$NOW" -ge "$LAST" ] || fail "the balance went from $LAST back to $NOW"
   LAST=$NOW
@@ -110,7 +128,7 @@ expect 200 '.balance == 400 and .served_by == "replica-b"'
 step "Stage 6, the limit. A user who never deposited can still get an old balance from replica A"
 SEEN=""
 for _ in 1 2; do # the app takes turns, so two reads reach both replicas
-  BODY=$(curl -s "$API/balance"); echo "   GET /balance, no cookie -> $(jq -c '[.served_by, .balance]' <<<"$BODY")"
+  BODY=$(curl -sS "$API/balance"); echo "   GET /balance, no cookie -> $(jq -c '[.served_by, .balance]' <<<"$BODY")"
   SEEN="$SEEN $(jq .balance <<<"$BODY")"
 done
 [[ $SEEN == *" 200"* && $SEEN == *" 400"* ]] || fail "expected one read of 200 and one of 400, got$SEEN"

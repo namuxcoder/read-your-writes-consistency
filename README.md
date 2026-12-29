@@ -37,12 +37,21 @@ asks next.
 
 ## Before you start
 
-You need Docker with Compose v2, `bash`, `curl` and `jq`. Port 8080 must be free.
+You need Docker with Compose v2, `bash`, `curl` and `jq`.
 
-To watch the whole story first, run `./demo.sh`. It plays every stage, checks each answer, and stops at the first
-wrong one. To go step by step, start from an empty database and paste these lines. Then keep using the same terminal.
+The demo uses port 8080. If another program already uses it, pick another port for either script:
 
 ```bash
+PORT=18080 ./demo.sh
+```
+
+To watch the whole story first, run `./demo.sh`. It plays every stage, checks each answer, and stops at the first
+wrong one. If it stops, it says why.
+
+To go step by step, start from an empty database and paste these lines. Then keep using the same terminal.
+
+```bash
+export PORT=8080          # change this if port 8080 is in use
 docker compose down -v    # deletes this demo's database, so the balance starts at $0
 docker compose up -d --build --wait
 JAR=$(mktemp)    # plays the browser: it keeps the app's cookie between requests
@@ -128,9 +137,9 @@ when someone adds replicas and changes nothing else.
 
 ```bash
 sql replica-a "SELECT pg_wal_replay_pause()"
-curl -s -c "$JAR" -X POST localhost:8080/deposit
+curl -s -c "$JAR" -X POST localhost:$PORT/deposit
 sleep 1
-curl -s -b "$JAR" 'localhost:8080/balance?routing=naive' | jq -c '{balance, served_by}'
+curl -s -b "$JAR" "localhost:$PORT/balance?routing=naive" | jq -c '{balance, served_by}'
 ```
 
 ```text
@@ -255,7 +264,7 @@ everything.
 #### See it
 
 ```bash
-curl -s -b "$JAR" -c "$JAR" localhost:8080/balance | jq -c '{balance, served_by, needed, replay_lsn}'
+curl -s -b "$JAR" -c "$JAR" localhost:$PORT/balance | jq -c '{balance, served_by, needed, replay_lsn}'
 ```
 
 ```text
@@ -268,8 +277,8 @@ Now make replica B fall behind too. No replica is ready, so the primary answers:
 
 ```bash
 sql replica-b "SELECT pg_wal_replay_pause()"
-curl -s -b "$JAR" -c "$JAR" -X POST localhost:8080/deposit
-curl -s -b "$JAR" -c "$JAR" localhost:8080/balance | jq -c '{balance, served_by}'
+curl -s -b "$JAR" -c "$JAR" -X POST localhost:$PORT/deposit
+curl -s -b "$JAR" -c "$JAR" localhost:$PORT/balance | jq -c '{balance, served_by}'
 ```
 
 ```text
@@ -307,8 +316,8 @@ cookie. Then refresh four times:
 ```bash
 sql replica-a "SELECT pg_wal_replay_resume()"; sql replica-b "SELECT pg_wal_replay_resume()"; sleep 1
 sql replica-a "SELECT pg_wal_replay_pause()"
-curl -s -X POST localhost:8080/deposit | jq -c '{balance}'; sleep 1
-for i in 1 2 3 4; do curl -s -b "$JAR" -c "$JAR" localhost:8080/balance | jq -c '{balance, served_by}'; done
+curl -s -X POST localhost:$PORT/deposit | jq -c '{balance}'; sleep 1
+for i in 1 2 3 4; do curl -s -b "$JAR" -c "$JAR" localhost:$PORT/balance | jq -c '{balance, served_by}'; done
 ```
 
 ```text
@@ -372,9 +381,9 @@ Make replica B fall behind again, deposit, and stop the primary:
 
 ```bash
 sql replica-b "SELECT pg_wal_replay_pause()"
-curl -s -b "$JAR" -c "$JAR" -X POST localhost:8080/deposit
+curl -s -b "$JAR" -c "$JAR" -X POST localhost:$PORT/deposit
 docker compose stop primary 2>/dev/null
-curl -s -b "$JAR" -w 'HTTP %{http_code}\n' localhost:8080/balance
+curl -s -b "$JAR" -w 'HTTP %{http_code}\n' localhost:$PORT/balance
 ```
 
 ```text
@@ -388,7 +397,7 @@ return an error". Let replica B catch up, while the primary is still down:
 
 ```bash
 sql replica-b "SELECT pg_wal_replay_resume()"; sleep 1
-curl -s -b "$JAR" -c "$JAR" localhost:8080/balance | jq -c '{balance, served_by}'
+curl -s -b "$JAR" -c "$JAR" localhost:$PORT/balance | jq -c '{balance, served_by}'
 ```
 
 ```text
@@ -403,7 +412,7 @@ money, so it may answer.
 This only protects the browser that made the deposit. Someone else sends no position, so any replica may answer:
 
 ```bash
-for i in 1 2; do curl -s localhost:8080/balance | jq -c '{balance, served_by}'; done
+for i in 1 2; do curl -s localhost:$PORT/balance | jq -c '{balance, served_by}'; done
 ```
 
 ```text

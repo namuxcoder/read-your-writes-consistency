@@ -5,20 +5,39 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export COMPOSE_PROJECT_NAME=read-your-writes-failover
+export PORT=${PORT:-8080}  # to use another port: PORT=18080 ./failover.sh
+API=http://localhost:$PORT
 JAR=$(mktemp)
 
 sql() { docker compose exec -T "$1" psql -U postgres -tAc "$2"; }
 step() { printf '\n=== %s\n' "$*"; }
 fail() { echo "   FAILED: $*"; exit 1; }
+set -E; trap 'echo "   STOPPED at line $LINENO: $BASH_COMMAND"' ERR
+
+start() { # build and start everything. If that fails, say why
+  local log; log=$(mktemp)
+  echo "   Starting the containers. The first time can take a few minutes"
+  if ! docker compose up -d --build --wait >"$log" 2>&1; then
+    tail -5 "$log" | sed 's/^/   /'
+    grep -qE 'port is already allocated|address already in use' "$log" &&
+      echo "   Another program uses port $PORT. Stop it, or pick another port: PORT=18080 $0"
+    rm -f "$log"; fail "the containers did not start"
+  fi
+  rm -f "$log"
+  # After a port clash, Docker can start the app without its port. Then another program would answer us.
+  docker compose port app 8080 >/dev/null 2>&1 ||
+    fail "another program uses port $PORT. Stop it, or pick another port: PORT=18080 $0"
+  for _ in $(seq 60); do curl -sf "$API/status" >/dev/null && return; sleep 0.5; done
+  docker compose logs --tail 5 app; fail "the app does not answer on $API"
+}
 trap 'docker compose down -v >/dev/null 2>&1; rm -f "$JAR"' EXIT
 
-docker compose up -d --build --wait >/dev/null 2>&1 || fail "could not start. Is port 8080 in use?"
-until curl -sf localhost:8080/status >/dev/null; do sleep 0.3; done
+start
 
 step "1. Replica B loses its connection to the primary. Then a user deposits \$100"
 REPLICA=$(docker compose ps -q replica-b)
 docker network disconnect "${COMPOSE_PROJECT_NAME}_default" "$REPLICA"
-echo "   $(curl -s -c "$JAR" -X POST localhost:8080/deposit)"
+echo "   $(curl -sS -c "$JAR" -X POST "$API/deposit")"
 POSITION=$(awk '$6 == "position" {print $7}' "$JAR")
 
 step "2. The primary dies, and replica B is promoted to be the new primary"
