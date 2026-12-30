@@ -165,7 +165,11 @@ caught_up() { # caught_up <replica>: wait until it has replayed everything on th
   fail "$1 did not catch up to $p"
 }
 
+FAILOVER=""  # set during the failover stage, which breaks the copies on purpose
 restore() { # on any exit: primary up, both replicas replaying, no cookie jar
+  if [ -n "$FAILOVER" ]; then  # replica B is a primary now, so the copies can't be repaired. Start again next time
+    docker compose down -v >/dev/null 2>&1 || true; rm -rf "$T"; return
+  fi
   docker compose start primary >/dev/null 2>&1 || true
   for r in replica-a replica-b; do sql "$r" "SELECT pg_wal_replay_resume()" >/dev/null 2>&1 || true; done
   rm -rf "$T"
@@ -362,6 +366,63 @@ SEEN=""
 for _ in 1 2; do call GET /balance none; SEEN="$SEEN $(jq .balance <<<"$BODY")"; done
 [[ $SEEN == *" 200"* && $SEEN == *" 400"* ]] || fail "expected one read of 200 and one of 400, got$SEEN"
 ok "one old answer, one new answer: the rule only protects your own writes"
+oks
+
+stage "Beyond the video: the primary dies, and a replica takes over. Is your position still good?"
+chart Browser App Primary "Replica A" "Replica B"
+event "Replica B" "[CUT OFF]" bad
+msg Browser App "deposit \$100"
+msg App Primary "add \$100"
+msg Primary App "\$500, at position P5"
+msg App Browser "\$500, cookie P5" good
+msg Primary "Replica A" "changes to P5"
+event Primary "[DIES]" bad
+event "Replica B" "[PROMOTED]" wait
+event "Replica B" "[past P5: check says yes]" wait
+event "Replica B" "[balance \$400: deposit lost]" bad
+draw
+note "this stage breaks the copies on purpose. At the end the demo deletes the containers, and the next run builds them again"
+FAILOVER=yes
+step "1. Bring every server back, with both replicas up to date"
+shown "docker compose start primary"
+docker compose start primary >/dev/null 2>&1
+for _ in $(seq 60); do curl -sf -X GET "$API/status" >/dev/null && break; sleep 0.5; done
+pause_replay replica-a resume
+pause_replay replica-b resume
+caught_up replica-a; caught_up replica-b
+step "2. Cut replica B off from the primary. Then deposit \$100"
+B=$(docker compose ps -q replica-b)
+NET=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$B")
+shown "docker network disconnect $NET $(docker inspect -f '{{.Name}}' "$B" | tr -d /)"
+docker network disconnect "$NET" "$B"
+call POST /deposit
+expect 200 '.balance == 500' "the deposit returned \$500"
+P5=$(position)
+caught_up replica-a
+servers
+step "3. The primary dies. Replica B is promoted to be the new primary, and takes new writes"
+shown "docker compose kill primary"
+docker compose kill primary >/dev/null 2>&1
+shown "docker compose exec replica-b psql -U postgres -c \"SELECT pg_promote()\""
+[ "$(sql replica-b "SELECT pg_promote()")" = t ] || fail "replica-b was not promoted"
+ok "replica B is the new primary"
+shown "docker compose exec replica-b psql -U postgres -c \"CREATE TABLE other_work AS SELECT generate_series(1, 1000)\""
+sql replica-b "CREATE TABLE other_work AS SELECT generate_series(1, 1000)" >/dev/null  # new writes move its position on
+step "4. Compare replica B's position with the cookie, as the app does"
+Q="SELECT pg_current_wal_lsn() AS position, pg_current_wal_lsn() >= '$P5' AS past_the_cookie, balance, ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int AS timeline FROM accounts WHERE user_id = 'ana'"
+shown "docker compose exec replica-b psql -U postgres -c \"$Q\""
+docker compose exec -T replica-b psql -U postgres -c "$Q" | sed '/^$/d; s/^/   /' | sed -E "s/\| t /| $YELLOW""t$OFF /; s/\|( +)400 \|/|\\1$RED""400$OFF |/"
+IFS='|' read -r _ PAST BALANCE TIMELINE <<<"$(sql replica-b "$Q")"
+[ "$PAST" = t ] || fail "expected replica B's position to be past $P5"
+ok "replica B is past the cookie's position $P5, so the check says yes"
+[ "$BALANCE" = 400 ] || fail "expected replica B to have the old balance of 400, got $BALANCE"
+ok "but replica B has \$400: the \$100 deposit is gone"
+[ "$TIMELINE" = 2 ] || fail "expected replica B to be on timeline 2, got $TIMELINE"
+ok "the deposit was written on timeline 1. Replica B is on timeline 2, so the positions don't compare"
+step "5. Delete the broken copies"
+shown "docker compose down -v"
+docker compose down -v >/dev/null 2>&1
+FAILOVER=""; rm -rf "$T"; trap - EXIT
 oks
 
 printf '\n%sEvery stage gave the expected answer.%s\n' "$GREEN" "$OFF"

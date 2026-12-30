@@ -72,7 +72,7 @@
    -----------+---------+------------+------------------
     primary   |     100 | 0/5000168  | it is the primary
     replica-a |       0 | 0/50000F8  | paused
-    replica-b |     100 | 0/50001A0  | yes
+    replica-b |     100 | 0/5000168  | yes
 
    3. Refresh, with no read-your-writes rule
    $ curl -X GET -b jar -c jar 'localhost:8080/balance?routing=naive' | jq -c 'del(.replay_lsn)'
@@ -136,19 +136,19 @@
    1. Stop replica B too, then deposit $100
    $ docker compose exec replica-b psql -U postgres -c "SELECT pg_wal_replay_pause()"
    $ curl -X POST -b jar -c jar localhost:8080/deposit | jq -c 'del(.replay_lsn)'
-   {"deposited":100,"balance":200,"position":"0/5000210"} HTTP 200
+   {"deposited":100,"balance":200,"position":"0/50001D8"} HTTP 200
 
    $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
    (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
     server    | balance | position   | applying changes
    -----------+---------+------------+------------------
-    primary   |     200 | 0/5000210  | it is the primary
+    primary   |     200 | 0/50001D8  | it is the primary
     replica-a |       0 | 0/50000F8  | paused
-    replica-b |     100 | 0/50001A0  | paused
+    replica-b |     100 | 0/5000168  | paused
 
    2. Refresh
    $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
-   {"balance":200,"served_by":"primary","needed":"0/5000210"} HTTP 200
+   {"balance":200,"served_by":"primary","needed":"0/50001D8"} HTTP 200
 
    OK  the deposit returned $200
    OK  no replica has P2, so the primary answered $200
@@ -327,5 +327,66 @@
    {"balance":400,"served_by":"replica-b","needed":null} HTTP 200
 
    OK  one old answer, one new answer: the rule only protects your own writes
+
+=== Beyond the video: the primary dies, and a replica takes over. Is your position still good?
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      |               |               |               |           [CUT OFF]
+      | deposit $100  |               |               |               |
+      |-------------->|               |               |               |
+      |               | add $100      |               |               |
+      |               |-------------->|               |               |
+      |               | $500, at position P5          |               |
+      |               |<--------------|               |               |
+      | $500, cookie P5               |               |               |
+      |<--------------|               |               |               |
+      |               |               | changes to P5 |               |
+      |               |               |-------------->|               |
+      |               |            [DIES]             |               |
+      |               |               |               |          [PROMOTED]
+      |               |               |               |   [past P5: check says yes]
+      |               |               |               | [balance $400: deposit lost]
+      |               |               |               |               |
+   (this stage breaks the copies on purpose. At the end the demo deletes the containers, and the next run builds them again)
+
+   1. Bring every server back, with both replicas up to date
+   $ docker compose start primary
+   $ docker compose exec replica-a psql -U postgres -c "SELECT pg_wal_replay_resume()"
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_wal_replay_resume()"
+
+   2. Cut replica B off from the primary. Then deposit $100
+   $ docker network disconnect read-your-writes-consistency_default read-your-writes-consistency-replica-b-1
+   $ curl -X POST -b jar -c jar localhost:8080/deposit | jq -c 'del(.replay_lsn)'
+   {"deposited":100,"balance":500,"position":"0/50004E8"} HTTP 200
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |     500 | 0/50004E8  | it is the primary
+    replica-a |     500 | 0/50004E8  | yes
+    replica-b |     400 | 0/5000368  | yes
+
+   3. The primary dies. Replica B is promoted to be the new primary, and takes new writes
+   $ docker compose kill primary
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_promote()"
+   $ docker compose exec replica-b psql -U postgres -c "CREATE TABLE other_work AS SELECT generate_series(1, 1000)"
+
+   4. Compare replica B's position with the cookie, as the app does
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_current_wal_lsn() AS position, pg_current_wal_lsn() >= '0/50004E8' AS past_the_cookie, balance, ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int AS timeline FROM accounts WHERE user_id = 'ana'"
+    position  | past_the_cookie | balance | timeline 
+   -----------+-----------------+---------+----------
+    0/5024610 | t               |     400 |        2
+   (1 row)
+
+   5. Delete the broken copies
+   $ docker compose down -v
+
+   OK  the deposit returned $500
+   OK  replica B is the new primary
+   OK  replica B is past the cookie's position 0/50004E8, so the check says yes
+   OK  but replica B has $400: the $100 deposit is gone
+   OK  the deposit was written on timeline 1. Replica B is on timeline 2, so the positions don't compare
 
 Every stage gave the expected answer.

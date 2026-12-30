@@ -1,4 +1,4 @@
-Last Updated: 2026-12-30 04:57 UTC
+Last Updated: 2026-12-30 05:09 UTC
 
 # Read your writes: build it yourself
 
@@ -507,25 +507,43 @@ primary until a replica passes it, or until 30 seconds have gone by.
 
 ### "The primary dies and a replica takes over. Is your position still good?"
 
-No, and this is the hardest question here. Run it (stop the demo first, it needs the same port):
-
-```bash
-docker compose down
-./failover.sh
-```
+No, and this is the hardest question here. The last stage of `./demo.sh` shows it. It breaks the copies on purpose,
+so at the end it deletes the containers, and the next run builds them again:
 
 ```text
-=== 1. Replica B loses its connection to the primary. Then a user deposits $100
-   {"deposited": 100, "balance": 100, "position": "0/50000F8"}
+   2. Cut replica B off from the primary. Then deposit $100
+   $ docker network disconnect read-your-writes-consistency_default read-your-writes-consistency-replica-b-1
+   $ curl -X POST -b jar -c jar localhost:8080/deposit | jq -c 'del(.replay_lsn)'
+   {"deposited":100,"balance":500,"position":"0/50004E8"} HTTP 200
 
-=== 2. The primary dies, and replica B is promoted to be the new primary
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |     500 | 0/50004E8  | it is the primary
+    replica-a |     500 | 0/50004E8  | yes
+    replica-b |     400 | 0/5000368  | yes
 
-=== 3. Compare positions, as the app does
-   0/5024298 >= 0/50000F8 is true, but the balance is $0
-   The deposit was written on timeline 1. This server is on timeline 2
+   3. The primary dies. Replica B is promoted to be the new primary, and takes new writes
+   $ docker compose kill primary
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_promote()"
+   $ docker compose exec replica-b psql -U postgres -c "CREATE TABLE other_work AS SELECT generate_series(1, 1000)"
+
+   4. Compare replica B's position with the cookie, as the app does
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_current_wal_lsn() AS position, pg_current_wal_lsn() >= '0/50004E8' AS past_the_cookie, balance, ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int AS timeline FROM accounts WHERE user_id = 'ana'"
+    position  | past_the_cookie | balance | timeline
+   -----------+-----------------+---------+----------
+    0/5024610 | t               |     400 |        2
+   (1 row)
+
+   OK  the deposit returned $500
+   OK  replica B is the new primary
+   OK  replica B is past the cookie's position 0/50004E8, so the check says yes
+   OK  but replica B has $400: the $100 deposit is gone
+   OK  the deposit was written on timeline 1. Replica B is on timeline 2, so the positions don't compare
+```
 
 The check passed, and the deposit is gone.
-```
 
 Two separate things went wrong:
 
@@ -608,15 +626,14 @@ docker compose down -v    # deletes the containers and the database
 | File | What it does |
 |---|---|
 | [`demo.sh`](demo.sh) | Plays every stage, draws it as a chart, and checks each answer |
-| [`failover.sh`](failover.sh) | Shows how a failover fools the check |
 | [`compose.yml`](compose.yml) | The primary, two replicas and the app |
 | [`primary/init.sh`](primary/init.sh), [`replica/replica.sh`](replica/replica.sh) | Set up the copying |
 | [`app/app.py`](app/app.py) | The app: deposit, balance, the position and the check |
 | [`images/shots.sh`](images/shots.sh) | Takes the pictures on this page from the video |
 
 The output on this page is from Linux, Docker 29 and PostgreSQL 17, on 2026-12-27. Your positions will be
-different. The balances, and which server answers, should be the same. On 2026-12-29, `demo.sh` and
-`failover.sh` also passed on macOS 15.5 (Intel, OrbStack), on port 18080.
+different. The balances, and which server answers, should be the same. On 2026-12-30, `demo.sh` also
+passed on macOS 15.5 (Intel, OrbStack).
 
 ## Sources
 
