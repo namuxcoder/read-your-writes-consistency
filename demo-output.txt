@@ -1,53 +1,331 @@
 
 === Stage 1. The setup: one app, one primary, two replicas. The balance is $0
-   GET /status -> HTTP 200 {"replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/50000F8"}}
-   OK: HTTP 200 and .replay_lsn["replica-a"] == .replay_lsn["replica-b"]
+   (starting the containers. The first time can take a few minutes)
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      | deposit       |               |               |               |
+      |-------------->|               |               |               |
+      |               | write         |               |               |
+      |               |-------------->|               |               |
+      |               |               | changes       |               |
+      |               |               |-------------->|               |
+      |               |               | changes       |               |
+      |               |               |------------------------------>|
+      | balance?      |               |               |               |
+      |-------------->|               |               |               |
+      |               | read          |               |               |
+      |               |---------------------------------------------->|
+      |               |               |               |               |
+   (writes go to the primary. The primary sends its changes to both replicas. Reads go to a replica)
+
+   1. Every server has $0, at the same position
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |       0 | 0/50000F8  | it is the primary
+    replica-a |       0 | 0/50000F8  | yes
+    replica-b |       0 | 0/50000F8  | yes
+
+   $ curl -X GET localhost:8080/status | jq -c 'del(.replay_lsn)'
+   {} HTTP 200
+
+   OK  both replicas are at the same position
 
 === Stage 2. The problem: replica A falls behind, a user deposits $100, and the refresh says $0
-   replica-a stopped applying changes
-   POST /deposit -> HTTP 200 {"deposited":100,"balance":100,"position":"0/5000168"}
-   OK: HTTP 200 and .balance == 100
-   GET /balance?routing=naive -> HTTP 200 {"balance":0,"served_by":"replica-a","needed":"0/5000168","replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/5000168"}}
-   OK: HTTP 200 and .balance == 0 and .served_by == "replica-a"
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      |               |               |           [PAUSED]            |
+      | deposit $100  |               |               |               |
+      |-------------->|               |               |               |
+      |               | add $100      |               |               |
+      |               |-------------->|               |               |
+      |               | $100, at position P1          |               |
+      |               |<--------------|               |               |
+      | $100, cookie P1               |               |               |
+      |<--------------|               |               |               |
+      |               |               | changes to P1 |               |
+      |               |               |------------------------------>|
+      | balance? (naive)              |               |               |
+      |-------------->|               |               |               |
+      |               | read balance  |               |               |
+      |               |------------------------------>|               |
+      |               | $0            |               |               |
+      |               |<------------------------------|               |
+      | $0            |               |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. Stop replica A from applying changes
+   $ docker compose exec replica-a psql -U postgres -c "SELECT pg_wal_replay_pause()"
+
+   2. Deposit $100. The app keeps the position in a cookie
+   $ curl -X POST -b jar -c jar localhost:8080/deposit | jq -c 'del(.replay_lsn)'
+   {"deposited":100,"balance":100,"position":"0/5000168"} HTTP 200
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |     100 | 0/5000168  | it is the primary
+    replica-a |       0 | 0/50000F8  | paused
+    replica-b |     100 | 0/50001A0  | yes
+
+   3. Refresh, with no read-your-writes rule
+   $ curl -X GET -b jar -c jar 'localhost:8080/balance?routing=naive' | jq -c 'del(.replay_lsn)'
+   {"balance":0,"served_by":"replica-a","needed":"0/5000168"} HTTP 200
+
+   OK  replica A is paused
+   OK  the deposit returned $100
+   OK  the refresh went to replica A, and showed $0
 
 === Stage 3. The question: how do you guarantee users see their own deposits? Nothing to run
 
 === Stage 4. The fix: the app remembers position 0/5000168, skips replica A, and reads replica B
-   GET /balance -> HTTP 200 {"balance":100,"served_by":"replica-b","needed":"0/5000168","replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/5000168"}}
-   OK: HTTP 200 and .balance == 100 and .served_by == "replica-b"
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      | balance? cookie P1            |               |               |
+      |-------------->|               |               |               |
+      |    [A is behind P1: skip]     |               |               |
+      |               | read balance  |               |               |
+      |               |---------------------------------------------->|
+      |               | $100          |               |               |
+      |               |<----------------------------------------------|
+      | $100          |               |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. The cookie carries the position
+   $ grep position jar
+   #HttpOnly_localhost	FALSE	/	FALSE	0	position	0/5000168
+
+   2. Refresh
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":100,"served_by":"replica-b","needed":"0/5000168"} HTTP 200
+
+   OK  the app skipped replica A, and replica B answered $100
 
 === Stage 4, continued. Replica B falls behind too, so the primary answers
-   POST /deposit -> HTTP 200 {"deposited":100,"balance":200,"position":"0/50001D8"}
-   OK: HTTP 200 and .balance == 200
-   GET /balance -> HTTP 200 {"balance":200,"served_by":"primary","needed":"0/50001D8","replay_lsn":{"replica-a":"0/50000F8","replica-b":"0/5000168"}}
-   OK: HTTP 200 and .balance == 200 and .served_by == "primary"
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      |               |               |               |           [PAUSED]
+      | deposit $100  |               |               |               |
+      |-------------->|               |               |               |
+      |               | add $100      |               |               |
+      |               |-------------->|               |               |
+      |               | $200, at position P2          |               |
+      |               |<--------------|               |               |
+      | $200, cookie P2               |               |               |
+      |<--------------|               |               |               |
+      | balance? cookie P2            |               |               |
+      |-------------->|               |               |               |
+      |       [A, B behind P2]        |               |               |
+      |               | read balance  |               |               |
+      |               |-------------->|               |               |
+      |               | $200          |               |               |
+      |               |<--------------|               |               |
+      | $200          |               |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. Stop replica B too, then deposit $100
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_wal_replay_pause()"
+   $ curl -X POST -b jar -c jar localhost:8080/deposit | jq -c 'del(.replay_lsn)'
+   {"deposited":100,"balance":200,"position":"0/5000210"} HTTP 200
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |     200 | 0/5000210  | it is the primary
+    replica-a |       0 | 0/50000F8  | paused
+    replica-b |     100 | 0/50001A0  | paused
+
+   2. Refresh
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":200,"served_by":"primary","needed":"0/5000210"} HTTP 200
+
+   OK  the deposit returned $200
+   OK  no replica has P2, so the primary answered $200
 
 === Stage 4, remember each read. Another device deposits $100. Your balance must not go up and then down
-   GET /balance -> HTTP 200 {"balance":200,"served_by":"replica-b","needed":"0/50001D8","replay_lsn":{"replica-a":"0/50001D8","replica-b":"0/50001D8"}}
-   another device deposits $100
-   GET /balance -> ["replica-a",200]
-   GET /balance -> ["replica-b",300]
-   GET /balance -> ["replica-b",300]
-   GET /balance -> ["replica-b",300]
-   GET /balance -> ["replica-b",300]
-   GET /balance -> ["replica-b",300]
-   OK: the balance never went down
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      |               |     [other device: +$100]     |               |
+      |               |               | changes       |               |
+      |               |               |------------------------------>|
+      | balance?      |               |               |               |
+      |-------------->|               |               |               |
+      |               | read balance  |               |               |
+      |               |------------------------------>|               |
+      |               | $200          |               |               |
+      |               |<------------------------------|               |
+      | $200, cookie moves            |               |               |
+      |<--------------|               |               |               |
+      | balance?      |               |               |               |
+      |-------------->|               |               |               |
+      |               | read balance  |               |               |
+      |               |---------------------------------------------->|
+      |               | $300          |               |               |
+      |               |<----------------------------------------------|
+      | $300, cookie moves            |               |               |
+      |<--------------|               |               |               |
+      | balance?      |               |               |               |
+      |-------------->|               |               |               |
+      |   [A is behind the cookie]    |               |               |
+      |               | read balance  |               |               |
+      |               |---------------------------------------------->|
+      |               | $300          |               |               |
+      |               |<----------------------------------------------|
+      | $300, never $200 again        |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. Both replicas catch up. Then replica A stops again
+   $ docker compose exec replica-a psql -U postgres -c "SELECT pg_wal_replay_resume()"
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_wal_replay_resume()"
+   $ docker compose exec replica-a psql -U postgres -c "SELECT pg_wal_replay_pause()"
+
+   2. Another device deposits $100. It has its own cookie jar
+   $ curl -X POST -c other localhost:8080/deposit | jq -c 'del(.replay_lsn)'
+   {"deposited":100,"balance":300,"position":"0/5000280"} HTTP 200
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |     300 | 0/5000280  | it is the primary
+    replica-a |     200 | 0/5000210  | paused
+    replica-b |     300 | 0/5000280  | yes
+
+   3. Refresh six times
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":300,"served_by":"replica-b","needed":"0/5000210"} HTTP 200
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":300,"served_by":"replica-b","needed":"0/5000280"} HTTP 200
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":300,"served_by":"replica-b","needed":"0/5000280"} HTTP 200
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":300,"served_by":"replica-b","needed":"0/5000280"} HTTP 200
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":300,"served_by":"replica-b","needed":"0/5000280"} HTTP 200
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":300,"served_by":"replica-b","needed":"0/5000280"} HTTP 200
+
+   OK  the other device's deposit returned $300
+   OK  the balance never went down, and ended at $300
 
 === Stage 5. The harder part: when servers can't reach each other, choose consistency or availability. Nothing to run
 
 === Stage 6. Choosing consistency: no replica has caught up and the primary is down, so return an error
-   POST /deposit -> HTTP 200 {"deposited":100,"balance":400,"position":"0/50002B8"}
-   OK: HTTP 200 and .balance == 400
-   GET /balance -> HTTP 503 {"error":"Can't confirm your latest balance. Try again."}
-   OK: HTTP 503 and .error == "Can't confirm your latest balance. Try again."
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      |               |               |               |           [PAUSED]
+      | deposit $100  |               |               |               |
+      |-------------->|               |               |               |
+      |               | add $100      |               |               |
+      |               |-------------->|               |               |
+      |               | $400, at position P4          |               |
+      |               |<--------------|               |               |
+      | $400, cookie P4               |               |               |
+      |<--------------|               |               |               |
+      |               |            [DOWN]             |               |
+      | balance? cookie P4            |               |               |
+      |-------------->|               |               |               |
+      |      [no server has P4]       |               |               |
+      | 503 can't confirm             |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. Stop replica B, deposit $100, then stop the primary
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_wal_replay_pause()"
+   $ curl -X POST -b jar -c jar localhost:8080/deposit | jq -c 'del(.replay_lsn)'
+   {"deposited":100,"balance":400,"position":"0/50002F0"} HTTP 200
+   $ docker compose stop primary
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |         |            | DOWN
+    replica-a |     200 | 0/5000210  | paused
+    replica-b |     300 | 0/5000280  | paused
+
+   2. Refresh
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"error":"Can't confirm your latest balance. Try again."} HTTP 503
+
+   OK  the deposit returned $400
+   OK  the app returned an error, not an old balance
 
 === Stage 6, continued. The primary is still down, but replica B catches up, so it may answer
-   GET /balance -> HTTP 200 {"balance":400,"served_by":"replica-b","needed":"0/50002B8","replay_lsn":{"replica-a":"0/50001D8","replica-b":"0/5000330"}}
-   OK: HTTP 200 and .balance == 400 and .served_by == "replica-b"
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      |               |            [DOWN]             |               |
+      |               |               |               |[applies its saved changes: P4]
+      | balance? cookie P4            |               |               |
+      |-------------->|               |               |               |
+      |               | read balance  |               |               |
+      |               |---------------------------------------------->|
+      |               | $400          |               |               |
+      |               |<----------------------------------------------|
+      | $400          |               |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. Replica B applies the changes it already received
+   $ docker compose exec replica-b psql -U postgres -c "SELECT pg_wal_replay_resume()"
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |         |            | DOWN
+    replica-a |     200 | 0/5000210  | paused
+    replica-b |     400 | 0/5000368  | yes
+
+   2. Refresh
+   $ curl -X GET -b jar -c jar localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":400,"served_by":"replica-b","needed":"0/50002F0"} HTTP 200
+
+   OK  replica B has P4, so it answered $400
 
 === Stage 6, the limit. A user who never deposited can still get an old balance from replica A
-   GET /balance, no cookie -> ["replica-b",400]
-   GET /balance, no cookie -> ["replica-a",200]
-   OK: one old answer, one new answer
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      | balance? no cookie            |               |               |
+      |-------------->|               |               |               |
+      |               | read balance  |               |               |
+      |               |------------------------------>|               |
+      |               | $200          |               |               |
+      |               |<------------------------------|               |
+      | $200          |               |               |               |
+      |<--------------|               |               |               |
+      | balance? no cookie            |               |               |
+      |-------------->|               |               |               |
+      |               | read balance  |               |               |
+      |               |---------------------------------------------->|
+      |               | $400          |               |               |
+      |               |<----------------------------------------------|
+      | $400          |               |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. Two reads with no cookie. The app takes turns, so they reach both replicas
+   $ curl -X GET localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":200,"served_by":"replica-a","needed":null} HTTP 200
+   $ curl -X GET localhost:8080/balance | jq -c 'del(.replay_lsn)'
+   {"balance":400,"served_by":"replica-b","needed":null} HTTP 200
+
+   OK  one old answer, one new answer: the rule only protects your own writes
 
 Every stage gave the expected answer.

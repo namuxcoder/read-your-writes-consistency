@@ -1,4 +1,4 @@
-Last Updated: 2026-12-29 05:18 UTC
+Last Updated: 2026-12-30 04:57 UTC
 
 # Read your writes: build it yourself
 
@@ -45,8 +45,66 @@ The demo uses port 8080. If another program already uses it, pick another port f
 PORT=18080 ./demo.sh
 ```
 
-To watch the whole story first, run `./demo.sh`. It plays every stage, checks each answer, and stops at the first
-wrong one. If it stops, it says why.
+To watch the whole story first, run `./demo.sh`. Each stage first draws a chart of the messages: one line for each
+part, and one arrow for each message, in time order. Then it runs the real commands, the same `curl` and `psql`
+commands you could type, and shows their output. Last come the checks, one OK line each. If an answer is wrong, the
+demo stops and says why.
+
+The colors are the same in the chart and in the output: red is a wrong answer or an error, yellow is a replica that
+is behind or paused, and green is an up-to-date answer. This is stage 2:
+
+```text
+=== Stage 2. The problem: replica A falls behind, a user deposits $100, and the refresh says $0
+
+   Browser           App           Primary        Replica A       Replica B
+      |               |               |               |               |
+      |               |               |           [PAUSED]            |
+      | deposit $100  |               |               |               |
+      |-------------->|               |               |               |
+      |               | add $100      |               |               |
+      |               |-------------->|               |               |
+      |               | $100, at position P1          |               |
+      |               |<--------------|               |               |
+      | $100, cookie P1               |               |               |
+      |<--------------|               |               |               |
+      |               |               | changes to P1 |               |
+      |               |               |------------------------------>|
+      | balance? (naive)              |               |               |
+      |-------------->|               |               |               |
+      |               | read balance  |               |               |
+      |               |------------------------------>|               |
+      |               | $0            |               |               |
+      |               |<------------------------------|               |
+      | $0            |               |               |               |
+      |<--------------|               |               |               |
+      |               |               |               |               |
+
+   1. Stop replica A from applying changes
+   $ docker compose exec replica-a psql -U postgres -c "SELECT pg_wal_replay_pause()"
+
+   2. Deposit $100. The app keeps the position in a cookie
+   $ curl -X POST -b jar -c jar localhost:8080/deposit | jq -c 'del(.replay_lsn)'
+   {"deposited":100,"balance":100,"position":"0/5000168"} HTTP 200
+
+   $ docker compose exec <server> psql -U postgres -c "SELECT balance, <position> FROM accounts WHERE user_id = 'ana'"
+   (run once on each server. <position> is pg_current_wal_lsn() on the primary, pg_last_wal_replay_lsn() on a replica)
+    server    | balance | position   | applying changes
+   -----------+---------+------------+------------------
+    primary   |     100 | 0/5000168  | it is the primary
+    replica-a |       0 | 0/50000F8  | paused
+    replica-b |     100 | 0/50001A0  | yes
+
+   3. Refresh, with no read-your-writes rule
+   $ curl -X GET -b jar -c jar 'localhost:8080/balance?routing=naive' | jq -c 'del(.replay_lsn)'
+   {"balance":0,"served_by":"replica-a","needed":"0/5000168"} HTTP 200
+
+   OK  replica A is paused
+   OK  the deposit returned $100
+   OK  the refresh went to replica A, and showed $0
+```
+
+Before each stage the demo waits: press Enter for the next stage, or `q` and Enter to quit. To run it without waiting,
+use `./demo.sh --no-pause`.
 
 To go step by step, start from an empty database and paste these lines. Then keep using the same terminal.
 
@@ -549,7 +607,7 @@ docker compose down -v    # deletes the containers and the database
 
 | File | What it does |
 |---|---|
-| [`demo.sh`](demo.sh) | Plays every stage and checks each answer |
+| [`demo.sh`](demo.sh) | Plays every stage, draws it as a chart, and checks each answer |
 | [`failover.sh`](failover.sh) | Shows how a failover fools the check |
 | [`compose.yml`](compose.yml) | The primary, two replicas and the app |
 | [`primary/init.sh`](primary/init.sh), [`replica/replica.sh`](replica/replica.sh) | Set up the copying |
